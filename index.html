@@ -1,0 +1,914 @@
+import hmac
+import os
+import secrets
+import sqlite3
+from collections import Counter
+from datetime import date, datetime, timedelta, timezone
+from functools import wraps
+from html import escape
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from flask import (
+    Flask, abort, g, redirect, request, send_file, session, url_for,
+)
+from werkzeug.security import check_password_hash, generate_password_hash
+
+
+# ---------- Application and database ----------
+
+ROOT = Path(__file__).resolve().parent
+DATA = Path(os.environ.get("REGISTER_DATA", ROOT / "private"))
+DATA.mkdir(mode=0o700, parents=True, exist_ok=True)
+DB_FILE = DATA / "discipline.sqlite3"
+SA = ZoneInfo("Africa/Johannesburg")
+
+app = Flask(__name__)
+app.config.update(
+    SECRET_KEY=os.environ.get("REGISTER_SECRET") or secrets.token_hex(32),
+    MAX_CONTENT_LENGTH=128 * 1024,
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=os.environ.get("REGISTER_HTTPS") == "1",
+    PERMANENT_SESSION_LIFETIME=timedelta(hours=8),
+)
+
+
+def today():
+    return datetime.now(SA).date()
+
+
+def timestamp():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def local_time(value):
+    if not value:
+        return "—"
+    return datetime.fromisoformat(value).astimezone(SA).strftime("%d %b %H:%M")
+
+
+def db():
+    if "db" not in g:
+        g.db = sqlite3.connect(DB_FILE, timeout=10)
+        g.db.row_factory = sqlite3.Row
+        g.db.execute("PRAGMA foreign_keys = ON")
+    return g.db
+
+
+@app.teardown_appcontext
+def close_db(_error):
+    connection = g.pop("db", None)
+    if connection:
+        connection.close()
+
+
+def rows(sql, params=()):
+    return db().execute(sql, params).fetchall()
+
+
+def one(sql, params=()):
+    return db().execute(sql, params).fetchone()
+
+
+def save(sql, params=()):
+    with db():
+        db().execute(sql, params)
+
+
+# ---------- School choices ----------
+
+CODE_TEXT = """101 Littering on campus or in vehicles
+102 Eating or drinking in the corridors
+103 Eating or drinking during contact time, including class and assembly
+104 Chewing gum
+105 Misconduct during assembly or hymn singing
+106 Entering an out-of-bounds area without permission
+107 Loitering in corridors, at the tuck shop or in toilets
+108 Misconduct or poor sportsmanship during an extra-mural activity or fixture
+109a Failure to submit an absentee or sick note
+109b Failure to return a library book
+109c Failure to attend an extra-mural activity
+109d Failure to attend classes, assembly or hymn singing
+109f Failure to return signed documents
+110 Continual interference with another learner in class
+111 Running or being disruptive in corridors
+112 Uniform infringement
+113 Failure to wear the correct uniform
+114 Failure to wear the correct sports or PE kit
+115 Disruptive behaviour in class
+116a Incomplete classwork
+116b Incomplete homework
+117 Missing required books, tablet, notes, stationery or equipment
+118 Arriving late for school
+119 Harsh, unkind or mean language or name-calling other than racial comments
+120 Incorrect make-up, earrings, jewellery or hair accessories
+121 Not greeting adults on campus
+122a Removing an iPad from a school bag without permission
+122b Using unapproved websites or applications
+122c Sharing login credentials or lacking required login details
+122d Arriving with an insufficiently charged iPad
+201 Vandalism
+202 Interfering with another person's possessions without consent
+203 Reckless or negligent behaviour
+204 Damaging another learner's property
+205 Dishonesty
+206 Intimidation by verbal or physical threat
+207 Obscene gestures
+208 Foul language
+209 Disrespect or insolence towards a teacher, parent, umpire or referee
+210 Ignoring or failing to carry out a specific instruction
+211 Continued disruptive behaviour in class or at an extra-mural activity
+212 Misconduct during reflection
+213 Missing reflection without a prior excuse note
+214 Copying another learner's classwork or homework
+215 Truancy from contact time
+216 Possession of a cellphone without permission
+217 Abuse of social media
+218 Tampering with safety or other school equipment
+219 Repetition of Level 1 offences
+220 Repetition of Level 1 iPad offences
+221 Inappropriate displays of affection between learners
+222 Roasting, harsh language or name-calling other than stereotyping or racial comments
+223 Socially inappropriate behaviour
+224 Prefect infringement — Prefect Heads only
+301 Possession of weapons
+302 Possession, viewing, posting, copying or distribution of pornographic material
+303 Assault with intent to cause grievous bodily harm
+304 Sexual abuse
+305 Repetition of Level 2 offences
+306 Use of weapons causing physical injury
+307 Public indecency
+308 Theft
+309 Malicious vandalism of school or other people's property
+310 Indecent assault
+311 Racism, racial insults, intolerance, colourism, stereotyping or discrimination
+312 Possession of offensive material
+313 Damage to the school's reputation
+314 Physical assault, including bumping, grabbing, pushing or tripping
+315 Bullying
+316 Cheating or involvement in cheating"""
+
+CODES = dict(line.split(" ", 1) for line in CODE_TEXT.splitlines())
+
+SUBJECTS = [
+    "Mathematics", "English", "isiZulu", "Afrikaans",
+    "Natural Sciences", "Social Sciences", "Life Skills",
+    "Educational Technology", "Physical Education", "Art",
+    "Drama", "Assembly", "Break", "Extra-mural activity",
+]
+
+SUPPORT = {
+    "Follow-up action": [
+        "Speak to learner", "Check homework diary", "Contact parent",
+        "Discuss with HOD", "Arrange support meeting",
+    ],
+    "Parent contact": [
+        "School email", "Phone call", "Parent portal", "Meeting",
+    ],
+    "Positive progress": [
+        "Homework completed", "Improved punctuality",
+        "Improved classroom behaviour", "Positive participation",
+        "Improved organisation",
+    ],
+}
+
+EXCEPTIONS = ["On leave", "School closed", "Not required"]
+
+
+def allowed(code):
+    role = g.user["role"]
+    if code == "224":
+        return role == "Prefect Head"
+    if code.startswith("3"):
+        return role in ("Principal", "Discipline HOD")
+    return code in CODES
+
+
+def initialise():
+    db().executescript("""
+        CREATE TABLE IF NOT EXISTS staff (
+            id INTEGER PRIMARY KEY,
+            username TEXT UNIQUE NOT NULL,
+            name TEXT NOT NULL,
+            role TEXT NOT NULL,
+            password TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS rooms (
+            name TEXT PRIMARY KEY,
+            venue TEXT NOT NULL DEFAULT '',
+            homeroom TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS learners (
+            id INTEGER PRIMARY KEY,
+            room TEXT NOT NULL REFERENCES rooms(name),
+            name TEXT NOT NULL,
+            UNIQUE(room, name)
+        );
+        CREATE TABLE IF NOT EXISTS incidents (
+            id INTEGER PRIMARY KEY,
+            learner INTEGER NOT NULL REFERENCES learners(id),
+            room TEXT NOT NULL REFERENCES rooms(name),
+            day TEXT NOT NULL,
+            subject TEXT NOT NULL,
+            code TEXT NOT NULL,
+            teacher INTEGER NOT NULL REFERENCES staff(id),
+            signature TEXT NOT NULL,
+            ticket TEXT NOT NULL UNIQUE
+        );
+        CREATE TABLE IF NOT EXISTS friday (
+            week TEXT NOT NULL,
+            teacher INTEGER NOT NULL REFERENCES staff(id),
+            clocked TEXT,
+            submitted TEXT,
+            exception TEXT,
+            PRIMARY KEY(week, teacher)
+        );
+        CREATE TABLE IF NOT EXISTS flags (
+            week TEXT NOT NULL,
+            teacher INTEGER NOT NULL,
+            learner INTEGER NOT NULL REFERENCES learners(id),
+            PRIMARY KEY(week, teacher, learner),
+            FOREIGN KEY(week, teacher) REFERENCES friday(week, teacher)
+        );
+        CREATE TABLE IF NOT EXISTS support (
+            id INTEGER PRIMARY KEY,
+            learner INTEGER NOT NULL REFERENCES learners(id),
+            kind TEXT NOT NULL,
+            choice TEXT NOT NULL,
+            owner INTEGER NOT NULL REFERENCES staff(id),
+            day TEXT NOT NULL,
+            status TEXT NOT NULL,
+            author INTEGER NOT NULL REFERENCES staff(id)
+        );
+    """)
+
+    if one("SELECT id FROM staff LIMIT 1"):
+        return
+
+    accounts = [
+        ("zulu", "Ms N. Zulu", "Teacher"),
+        ("daniels", "Mr Daniels", "Teacher"),
+        ("naidoo", "Mrs Naidoo", "Prefect Head"),
+        ("mokoena", "Ms Mokoena", "Discipline HOD"),
+        ("principal", "Demo Principal", "Principal"),
+    ]
+
+    print("\nFIRST START — save these pilot passwords privately:\n")
+    with db():
+        for username, name, role in accounts:
+            password = secrets.token_urlsafe(12)
+            db().execute(
+                "INSERT INTO staff(username,name,role,password) VALUES(?,?,?,?)",
+                (username, name, role, generate_password_hash(password)),
+            )
+            print(f"{username:<12} {password}")
+
+        for grade in range(1, 8):
+            for letter in "ABCDEFG":
+                room = f"{grade}{letter}"
+                db().execute(
+                    "INSERT INTO rooms VALUES(?,?,?)",
+                    (room, "W16" if room == "4C" else "",
+                     "Ms N. Zulu" if room == "4C" else ""),
+                )
+                for number in range(1, 4):
+                    db().execute(
+                        "INSERT INTO learners(room,name) VALUES(?,?)",
+                        (room, f"Practice learner {room}-{number}"),
+                    )
+    print("\nOpen http://127.0.0.1:8000\n")
+
+
+# ---------- Shared page controls ----------
+
+def e(value):
+    return escape(str(value), quote=True)
+
+
+def options(items, current=None):
+    parts = []
+    for item in items:
+        value, label = item if isinstance(item, tuple) else (item, item)
+        selected = " selected" if str(value) == str(current) else ""
+        parts.append(
+            f'<option value="{e(value)}"{selected}>{e(label)}</option>'
+        )
+    return "".join(parts)
+
+
+def select(label, name, items, current=None, extra=""):
+    return (
+        f'<label>{e(label)}<select name="{e(name)}" {extra}>'
+        f'{options(items, current)}</select></label>'
+    )
+
+
+def hidden(name, value):
+    return f'<input type="hidden" name="{e(name)}" value="{e(value)}">'
+
+
+def post_form(contents, endpoint="", extra=""):
+    return (
+        f'<form method="post" action="{e(endpoint)}" {extra}>'
+        + hidden("csrf", session["csrf"])
+        + contents + "</form>"
+    )
+
+
+def button(label):
+    return f'<button type="submit">{e(label)}</button>'
+
+
+def page(title, body):
+    nav = ""
+    if g.user:
+        links = [
+            ("/", "Record infringement"), ("/files", "Class files"),
+            ("/friday", "Friday return"), ("/support", "Learner support"),
+            ("/parent", "Parent report"),
+        ]
+        if g.user["role"] == "Principal":
+            links.append(("/principal", "Principal dashboard"))
+        nav = "<nav>" + " ".join(
+            f'<a href="{path}">{e(label)}</a>' for path, label in links
+        ) + post_form(button("Sign out"), "/logout") + "</nav>"
+
+    logo = '<img src="/logo" alt="Trinityhouse">' if (ROOT / "trinityhouse.png").exists() else ""
+    return f"""<!doctype html>
+<html lang="en-ZA"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{e(title)} · Trinityhouse</title>
+<style>
+*{{box-sizing:border-box}} body{{margin:0;background:#f4f5f6;color:#18304c;
+font:16px/1.45 system-ui,sans-serif}}header{{background:#18304c;color:white;
+padding:18px 5%;border-bottom:5px solid #d6a33d}}header img{{float:right;
+height:64px;background:white;border-radius:5px}}h1,h2,h3{{font-family:Georgia,serif}}
+header h1{{margin:3px 0}}main{{max-width:1060px;margin:auto;padding:20px}}
+section,article,details{{background:white;padding:16px;margin:12px 0;
+border:1px solid #d7dce2;border-radius:8px}}nav{{display:flex;flex-wrap:wrap;
+align-items:center;gap:12px;padding:12px 5%;background:white}}
+nav a{{color:#713144;font-weight:600}}nav form{{display:inline;margin:0}}
+label{{display:block;font-weight:600;margin:8px 0}}input,select,button{{font:inherit;
+padding:9px;border:1px solid #a1abb6;border-radius:5px}}select,input:not([type=hidden])
+{{max-width:100%}}label select,label input{{display:block;width:100%}}
+button{{background:#713144;color:white;cursor:pointer;margin:5px 0}}
+table{{border-collapse:collapse;width:100%;background:white}}th,td{{text-align:left;
+padding:8px;border-bottom:1px solid #ddd;overflow-wrap:anywhere}}th{{background:#edf1f5}}
+.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px}}
+.review{{color:#982839;font-weight:bold}}.scroll{{overflow:auto}}
+.bar{{display:inline-block;background:#426582;height:14px;vertical-align:middle}}
+.muted{{color:#536273}}summary{{cursor:pointer;font-weight:600}}
+@page{{size:A4;margin:14mm}}@media print{{nav,.controls,button{{display:none!important}}
+body,main,section,article{{background:white;margin:0;padding:0;border:0}}
+header{{background:white;color:black;padding:4px}}.classfile+.classfile{{break-before:page}}
+tr{{break-inside:avoid}}.bar{{print-color-adjust:exact}}}}
+</style></head><body><header>{logo}<small>Trinityhouse Randpark Ridge Preparatory</small>
+<h1>{e(title)}</h1></header>{nav}<main>{body}</main></body></html>"""
+
+
+def table(headers, records):
+    head = "".join(f"<th>{e(v)}</th>" for v in headers)
+    body = "".join(
+        "<tr>" + "".join(f"<td>{e(v)}</td>" for v in record) + "</tr>"
+        for record in records
+    )
+    return f'<div class="scroll"><table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>'
+
+
+def login_required(fn):
+    @wraps(fn)
+    def wrapped(*args, **kwargs):
+        if not g.user:
+            return redirect(url_for("login"))
+        return fn(*args, **kwargs)
+    return wrapped
+
+
+@app.before_request
+def prepare():
+    session.setdefault("csrf", secrets.token_urlsafe(24))
+    g.user = one("SELECT * FROM staff WHERE id=?", (session.get("uid"),))
+    if request.method == "POST":
+        if not hmac.compare_digest(session["csrf"], request.form.get("csrf", "")):
+            abort(403)
+
+
+@app.after_request
+def private_response(response):
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
+@app.get("/logo")
+def logo():
+    path = ROOT / "trinityhouse.png"
+    if not path.is_file():
+        abort(404)
+    return send_file(path)
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    message = ""
+    if request.method == "POST":
+        account = one(
+            "SELECT * FROM staff WHERE username=?",
+            (request.form.get("username", "").strip().lower(),),
+        )
+        if account and check_password_hash(account["password"], request.form.get("password", "")):
+            session.clear()
+            session.permanent = True
+            session["uid"] = account["id"]
+            session["csrf"] = secrets.token_urlsafe(24)
+            return redirect("/")
+        message = "<p>Check your username and password.</p>"
+    return page("Staff sign-in", message + post_form(
+        '<label>Username<input name="username" required autocomplete="username"></label>'
+        '<label>Password<input type="password" name="password" required '
+        'autocomplete="current-password"></label>' + button("Sign in")
+    ))
+
+
+@app.post("/logout")
+def logout():
+    session.clear()
+    return redirect("/login")
+
+
+def date_value(value):
+    try:
+        return date.fromisoformat(value)
+    except (TypeError, ValueError):
+        abort(400)
+
+
+def room_names():
+    return [r["name"] for r in rows("SELECT name FROM rooms ORDER BY name")]
+
+
+def roster(room):
+    return [(r["id"], r["name"]) for r in rows(
+        "SELECT id,name FROM learners WHERE room=? ORDER BY name", (room,)
+    )]
+
+
+def room_control(room, path):
+    return (
+        f'<form class="controls" method="get" action="{path}">'
+        + select("Homeroom class", "room", room_names(), room)
+        + button("Load class") + "</form>"
+    )
+
+
+def learner_in_room(room, learner_id):
+    learner = one("SELECT * FROM learners WHERE id=? AND room=?", (learner_id, room))
+    if not learner:
+        abort(400)
+    return learner
+
+
+def staff_options():
+    return [(r["id"], r["name"]) for r in rows("SELECT id,name FROM staff ORDER BY name")]
+
+
+def bars(counts):
+    maximum = max(counts.values(), default=1) or 1
+    return "".join(
+        f'<p>{e(label)} &nbsp; <span class="bar" style="width:{55*n/maximum:.1f}%">'
+        f'</span> <strong>{n}</strong></p>'
+        for label, n in counts.items()
+    )
+
+
+# ---------- Capture and class files ----------
+
+@app.route("/", methods=["GET", "POST"])
+@login_required
+def register():
+    room = request.values.get("room", "4C")
+    if room not in room_names():
+        abort(400)
+    if request.method == "POST":
+        learner = learner_in_room(room, request.form.get("learner"))
+        code = request.form.get("code", "")
+        subject = request.form.get("subject")
+        day = date_value(request.form.get("day"))
+        if not allowed(code) or code not in CODES:
+            abort(403)
+        if subject not in SUBJECTS or day > today():
+            abort(400)
+        signature = request.form.get("signature", "")
+        if signature != "Acknowledged on screen":
+            abort(400)
+        ticket = request.form.get("ticket", "")
+        if not ticket or ticket != session.get("entry_ticket"):
+            return redirect(url_for("register", room=room))
+        save(
+            """INSERT OR IGNORE INTO incidents
+               (learner,room,day,subject,code,teacher,signature,ticket)
+               VALUES(?,?,?,?,?,?,?,?)""",
+            (learner["id"], room, day.isoformat(), subject, code,
+             g.user["id"], signature, ticket),
+        )
+        session.pop("entry_ticket", None)
+        return redirect(url_for("register", room=room, saved="1"))
+
+    session["entry_ticket"] = secrets.token_urlsafe(20)
+    body = room_control(room, "/")
+    if request.args.get("saved"):
+        body += "<p><strong>Entry saved to the class file.</strong></p>"
+    body += post_form(
+        hidden("room", room) + hidden("ticket", session["entry_ticket"])
+        + f"<p>Recording teacher: <strong>{e(g.user['name'])}</strong></p>"
+        + select("Learner", "learner", roster(room))
+        + f'<label>Date<input type="date" name="day" value="{today()}" max="{today()}" required></label>'
+        + select("Subject", "subject", SUBJECTS)
+        + select("Infringement", "code", [
+            (code, f"{code} · {description}") for code, description in CODES.items()
+            if allowed(code)
+        ])
+        + '<label><input type="checkbox" name="signature" value="Acknowledged on screen" '
+          'required style="display:inline;width:auto"> Learner acknowledges this entry on screen</label>'
+        + button("Save infringement")
+    )
+    return page("Recording infringement", body)
+
+
+def incidents(where="", params=()):
+    return rows(
+        """SELECT i.*,l.name AS learner_name,s.name AS teacher_name
+           FROM incidents i JOIN learners l ON l.id=i.learner
+           JOIN staff s ON s.id=i.teacher """
+        + where + " ORDER BY i.day DESC,i.id DESC", params,
+    )
+
+
+@app.get("/files")
+@login_required
+def files():
+    grade = request.args.get("grade", "")
+    selected = request.args.get("room", "4C" if "grade" not in request.args else "")
+    year = request.args.get("year", str(today().year))
+    choices = [r for r in room_names() if not grade or r.startswith(grade)]
+    if selected and selected not in choices:
+        selected = ""
+    filters = (
+        '<form class="controls" method="get"><div class="grid">'
+        + select("Grade", "grade", [("", "All grades")] + list("1234567"), grade)
+        + select("Class", "room", [("", "All classes in grade")] + room_names(), selected)
+        + f'<label>Year<input type="number" name="year" value="{e(year)}" required></label>'
+        + "</div>" + button("Show files") + "</form>"
+        + '<button onclick="window.print()">Print / Save PDF</button>'
+    )
+    pages = []
+    for room in ([selected] if selected else choices):
+        info = one("SELECT * FROM rooms WHERE name=?", (room,))
+        records = incidents("WHERE i.room=? AND substr(i.day,1,4)=?", (room, year))
+        pages.append(
+            f'<article class="classfile"><h2>Grade {e(room)} · {e(year)}</h2>'
+            f'<p>Homeroom: {e(info["homeroom"] or "To be assigned")} · '
+            f'Venue: {e(info["venue"] or "To be assigned")}</p>'
+            + (table(
+                ["Date", "Learner", "Subject", "Code and infringement", "Teacher", "Acknowledgement"],
+                [(r["day"], r["learner_name"], r["subject"],
+                  r["code"] + " · " + CODES[r["code"]], r["teacher_name"], r["signature"])
+                 for r in records],
+            ) if records else "<p>No entries for this class and year.</p>")
+            + "</article>"
+        )
+    return page("Class discipline files", filters + "".join(pages))
+
+
+# ---------- Friday returns ----------
+
+def default_friday(day):
+    monday = day - timedelta(days=day.weekday())
+    return monday + timedelta(days=4)
+
+
+def chosen_friday(value):
+    day = date_value(value)
+    if day.weekday() != 4 or day > default_friday(today()):
+        abort(400)
+    return day.isoformat()
+
+
+@app.route("/friday", methods=["GET", "POST"])
+@login_required
+def friday():
+    week = chosen_friday(request.values.get("week", str(default_friday(today()))))
+    room = request.values.get("room", "4C")
+    if room not in room_names():
+        abort(400)
+    uid = g.user["id"]
+    current = one("SELECT * FROM friday WHERE week=? AND teacher=?", (week, uid))
+    if request.method == "POST":
+        action = request.form.get("action")
+        if current and (current["submitted"] or current["exception"]):
+            abort(409)
+        if action == "clock":
+            save(
+                """INSERT INTO friday(week,teacher,clocked) VALUES(?,?,?)
+                   ON CONFLICT(week,teacher) DO UPDATE SET clocked=COALESCE(friday.clocked,excluded.clocked)
+                   WHERE friday.submitted IS NULL AND friday.exception IS NULL""",
+                (week, uid, timestamp()),
+            )
+        elif action == "submit" and current and current["clocked"]:
+            selected = request.form.getlist("flag")
+            with db():
+                result = db().execute(
+                    """UPDATE friday SET submitted=? WHERE week=? AND teacher=?
+                       AND submitted IS NULL AND exception IS NULL AND clocked IS NOT NULL""",
+                    (timestamp(), week, uid),
+                )
+                if result.rowcount != 1:
+                    abort(409)
+                for learner_id in set(selected):
+                    if not one("SELECT id FROM learners WHERE id=?", (learner_id,)):
+                        abort(400)
+                    db().execute("INSERT INTO flags VALUES(?,?,?)", (week, uid, learner_id))
+        else:
+            abort(400)
+        return redirect(url_for("friday", week=week, room=room))
+
+    body = (
+        '<form method="get" class="controls">'
+        + select("Friday", "week", [
+            str(default_friday(today()) - timedelta(weeks=i)) for i in range(53)
+        ], week)
+        + button("Open weekly return") + "</form>"
+        + f"<p><strong>{e(g.user['name'])}</strong> · Friday {e(week)}</p>"
+    )
+    if current and current["exception"]:
+        body += f"<p>Return exception: {e(current['exception'])}</p>"
+    elif current and current["submitted"]:
+        body += f"<p>Submitted at {e(local_time(current['submitted']))} SAST.</p>"
+    else:
+        if date.fromisoformat(week) <= today():
+            body += '<p class="review">Your Friday return is outstanding.</p>'
+        if not current or not current["clocked"]:
+            body += post_form(hidden("week", week) + hidden("action", "clock") + button("Clock in"))
+        else:
+            all_learners = [(r["id"], r["room"] + " · " + r["name"]) for r in rows(
+                "SELECT id,room,name FROM learners ORDER BY room,name"
+            )]
+            body += f"<p>Clocked in at {e(local_time(current['clocked']))} SAST.</p>"
+            body += post_form(
+                hidden("week", week) + hidden("action", "submit")
+                + select("Flag learners for follow-up, or leave empty for no concerns",
+                         "flag", all_learners, extra='multiple size="8"')
+                + button("Submit weekly return")
+            )
+    return page("Friday teacher return", body)
+
+
+# ---------- Learner support and parent reports ----------
+
+@app.route("/support", methods=["GET", "POST"])
+@login_required
+def support():
+    room = request.values.get("room", "4C")
+    choices = roster(room)
+    if not choices:
+        abort(400)
+    lid = request.values.get("learner", choices[0][0])
+    learner = learner_in_room(room, lid)
+    if request.method == "POST":
+        update = request.form.get("update")
+        if update:
+            item = one("SELECT * FROM support WHERE id=? AND learner=?", (update, lid))
+            if not item:
+                abort(404)
+            if item["owner"] != g.user["id"] and g.user["role"] != "Principal":
+                abort(403)
+            transitions = {"Open": "Completed", "Awaiting reply": "Reply received"}
+            if item["status"] in transitions:
+                save("UPDATE support SET status=? WHERE id=?",
+                     (transitions[item["status"]], item["id"]))
+        else:
+            choice = request.form.get("choice")
+            kind = next((k for k, values in SUPPORT.items() if choice in values), None)
+            if not kind:
+                abort(400)
+            owner = request.form.get("owner") if kind == "Follow-up action" else g.user["id"]
+            if not one("SELECT id FROM staff WHERE id=?", (owner,)):
+                abort(400)
+            day = date_value(request.form.get("day"))
+            state = {"Follow-up action": "Open", "Positive progress": "Observed",
+                     "Parent contact": request.form.get("reply")}[kind]
+            if kind == "Parent contact" and state not in ("Awaiting reply", "Reply received", "No reply needed"):
+                abort(400)
+            save(
+                """INSERT INTO support(learner,kind,choice,owner,day,status,author)
+                   VALUES(?,?,?,?,?,?,?)""",
+                (lid, kind, choice, owner, day.isoformat(), state, g.user["id"]),
+            )
+        return redirect(url_for("support", room=room, learner=lid))
+
+    body = room_control(room, "/support")
+    body += (
+        '<form method="get">' + hidden("room", room)
+        + select("Learner", "learner", choices, lid) + button("Open learner history") + "</form>"
+        + f"<h2>{e(learner['name'])} · {e(room)}</h2>"
+    )
+    body += post_form(
+        hidden("room", room) + hidden("learner", lid)
+        + select("Action, parent contact or positive observation", "choice",
+                 [(v, f"{k} · {v}") for k, values in SUPPORT.items() for v in values])
+        + select("Responsible teacher for a follow-up action", "owner", staff_options(), g.user["id"])
+        + f'<label>Review date, or date of contact/observation<input type="date" name="day" value="{today()}" required></label>'
+        + select("For parent contact", "reply", ["Awaiting reply", "Reply received", "No reply needed"])
+        + button("Save support record")
+    )
+    history = rows(
+        """SELECT a.*,s.name AS owner_name FROM support a JOIN staff s ON s.id=a.owner
+           WHERE learner=? ORDER BY day DESC,a.id DESC""", (lid,)
+    )
+    for item in history:
+        body += (
+            f"<article><strong>{e(item['choice'])}</strong><p>{e(item['day'])} · "
+            f"{e(item['owner_name'])} · {e(item['status'])}</p>"
+        )
+        if item["status"] in ("Open", "Awaiting reply") and (
+            item["owner"] == g.user["id"] or g.user["role"] == "Principal"
+        ):
+            body += post_form(
+                hidden("room", room) + hidden("learner", lid) + hidden("update", item["id"])
+                + button("Mark completed" if item["status"] == "Open" else "Mark reply received")
+            )
+        body += "</article>"
+    return page("Learner support", body)
+
+
+@app.get("/parent")
+@login_required
+def parent():
+    room = request.args.get("room", "4C")
+    choices = roster(room)
+    if not choices:
+        abort(400)
+    lid = request.args.get("learner", choices[0][0])
+    learner = learner_in_room(room, lid)
+    start = date_value(request.args.get("start", f"{today().year}-01-01"))
+    end = date_value(request.args.get("end", str(today())))
+    if end < start or (end - start).days > 366:
+        abort(400)
+    body = room_control(room, "/parent")
+    body += (
+        '<form method="get" class="controls">' + hidden("room", room)
+        + select("Learner", "learner", choices, lid)
+        + f'<label>From<input type="date" name="start" value="{start}"></label>'
+        + f'<label>To<input type="date" name="end" value="{end}"></label>'
+        + button("Preview report") + "</form>"
+    )
+    records = incidents("WHERE i.learner=? AND i.day BETWEEN ? AND ?",
+                        (lid, start.isoformat(), end.isoformat()))
+    month = start.replace(day=1)
+    counts = {}
+    while month <= end:
+        counts[month.strftime("%b %Y")] = 0
+        month = (month.replace(day=28) + timedelta(days=4)).replace(day=1)
+    for item in records:
+        counts[date.fromisoformat(item["day"]).strftime("%b %Y")] += 1
+    body += (
+        f"<article><h2>{e(learner['name'])} · {e(room)}</h2>"
+        f"<p>{e(start)} to {e(end)} · {len(records)} recorded infringements</p>"
+        "<h3>Monthly graph</h3>" + bars(counts)
+        + table(["Date", "Subject", "Infringement"],
+                [(r["day"], r["subject"], CODES[r["code"]]) for r in records])
+    )
+    progress = rows(
+        """SELECT day,choice FROM support WHERE learner=? AND kind='Positive progress'
+           AND day BETWEEN ? AND ? ORDER BY day""",
+        (lid, start.isoformat(), end.isoformat()),
+    )
+    if progress:
+        body += "<h3>Positive progress</h3>" + table(
+            ["Date", "Observation"], [(p["day"], p["choice"]) for p in progress]
+        )
+    body += (
+        "<p>Please contact the homeroom teacher if you would like to discuss support for your child.</p>"
+        '</article><button class="controls" onclick="window.print()">Print / Save parent PDF</button>'
+        '<p class="controls">Send the saved PDF privately through school email or the parent portal.</p>'
+    )
+    return page("Private parent report", body)
+
+
+# ---------- Principal dashboard ----------
+
+@app.route("/principal", methods=["GET", "POST"])
+@login_required
+def principal():
+    if g.user["role"] != "Principal":
+        abort(403)
+    monday = today() - timedelta(days=today().weekday())
+    week = chosen_friday(request.values.get("week", str(monday - timedelta(days=3))))
+    if request.method == "POST":
+        uid = request.form.get("teacher")
+        reason = request.form.get("reason")
+        if not one("SELECT id FROM staff WHERE id=?", (uid,)) or reason not in ["Required"] + EXCEPTIONS:
+            abort(400)
+        save(
+            """INSERT INTO friday(week,teacher,exception) VALUES(?,?,?)
+               ON CONFLICT(week,teacher) DO UPDATE SET exception=excluded.exception
+               WHERE friday.submitted IS NULL""",
+            (week, uid, None if reason == "Required" else reason),
+        )
+        return redirect(url_for("principal", week=week))
+
+    grade = request.args.get("grade", "")
+    room = request.args.get("room", "")
+    year = request.args.get("year", str(today().year))
+    limit = request.args.get("limit", "3")
+    if grade not in [""] + list("1234567") or room not in [""] + room_names() or limit not in ["2", "3", "4", "5"]:
+        abort(400)
+    data = incidents(
+        """WHERE substr(i.day,1,4)=? AND (?='' OR substr(i.room,1,1)=?)
+           AND (?='' OR i.room=?)""", (year, grade, grade, room, room)
+    )
+    body = (
+        '<form method="get"><div class="grid">'
+        + select("Grade", "grade", [("", "All grades")] + list("1234567"), grade)
+        + select("Class", "room", [("", "All classes")] + room_names(), room)
+        + select("Review threshold", "limit", ["2", "3", "4", "5"], limit)
+        + f'<label>Year<input type="number" name="year" value="{e(year)}"></label>'
+        + f'<label>Friday returns<input type="date" name="week" value="{e(week)}"></label>'
+        + "</div>" + button("Update dashboard") + "</form>"
+    )
+    people = Counter((r["learner"], r["learner_name"], r["room"]) for r in data)
+    grade_counts = Counter(r["room"][0] for r in data)
+    body += (
+        f"<section><h2>Infringement overview</h2><p>{len(data)} entries · "
+        f"{len(people)} learners · {sum(n >= int(limit) for n in people.values())} for review</p>"
+        + bars({f"Grade {i}": grade_counts[str(i)] for i in range(1, 8) if not grade or str(i) == grade})
+    )
+    for (lid, name, homeroom), total in people.most_common():
+        style = ' class="review"' if total >= int(limit) else ""
+        label = " · Review" if total >= int(limit) else ""
+        body += f'<details><summary{style}>{e(homeroom)} · {e(name)} · {total} entries{label}</summary>'
+        body += table(["Date", "Infringement", "Teacher"], [
+            (r["day"], CODES[r["code"]], r["teacher_name"]) for r in data if r["learner"] == lid
+        ])
+        body += f'<a href="{url_for("support", room=homeroom, learner=lid)}">Open learner support</a></details>'
+    body += "</section>"
+
+    returns = rows(
+        """SELECT s.name,f.clocked,f.submitted,f.exception FROM staff s
+           LEFT JOIN friday f ON f.teacher=s.id AND f.week=? ORDER BY s.name""", (week,)
+    )
+    outstanding = sum(not r["submitted"] and not r["exception"] for r in returns)
+    flags = rows(
+        """SELECT l.id,l.name,l.room,s.name AS teacher FROM flags f
+           JOIN learners l ON l.id=f.learner JOIN staff s ON s.id=f.teacher
+           WHERE f.week=? ORDER BY l.room,l.name""", (week,)
+    )
+    actions = rows(
+        """SELECT a.day,a.choice,l.name,l.room,s.name AS owner FROM support a
+           JOIN learners l ON l.id=a.learner JOIN staff s ON s.id=a.owner
+           WHERE a.kind='Follow-up action' AND a.status='Open' ORDER BY a.day"""
+    )
+    due = [r for r in actions if str(today()) <= r["day"] <= str(monday + timedelta(days=6))]
+    overdue = [r for r in actions if r["day"] < str(today())]
+
+    body += (
+        f"<section><h2>Monday summary</h2><p>Friday {e(week)} · "
+        f"{outstanding} outstanding returns · {len(flags)} flags · "
+        f"{len(due)} actions due this week · {len(overdue)} overdue</p>"
+    )
+    for label, group in [("Overdue follow-ups", overdue), ("Due this week", due)]:
+        body += f"<details><summary>{label} ({len(group)})</summary>"
+        body += table(["Class", "Learner", "Action", "Owner", "Review date"], [
+            (r["room"], r["name"], r["choice"], r["owner"], r["day"]) for r in group
+        ]) + "</details>"
+    body += "<h3>Friday learner flags</h3>"
+    for flag in flags:
+        link = url_for("support", room=flag["room"], learner=flag["id"])
+        body += f'<p><a href="{link}">{e(flag["room"])} · {e(flag["name"])}</a> · {e(flag["teacher"])}</p>'
+    if not flags:
+        body += "<p>No learners flagged for this Friday.</p>"
+
+    def status(r):
+        if r["submitted"]:
+            submitted_day = datetime.fromisoformat(r["submitted"]).astimezone(SA).date()
+            return "Submitted late" if submitted_day > date.fromisoformat(week) else "Submitted"
+        return r["exception"] or ("Clocked in — awaiting return" if r["clocked"] else "Outstanding")
+
+    body += "<h3>Staff submission tracker</h3>" + table(
+        ["Teacher", "Status", "Clock-in (SAST)", "Submission (SAST)"],
+        [(r["name"], status(r), local_time(r["clocked"]), local_time(r["submitted"])) for r in returns]
+    )
+    body += post_form(
+        hidden("week", week) + select("Staff member", "teacher", staff_options())
+        + select("Friday requirement", "reason", ["Required"] + EXCEPTIONS)
+        + button("Save exception")
+    ) + "</section>"
+    return page("Principal dashboard", body)
+
+
+if __name__ == "__main__":
+    with app.app_context():
+        initialise()
+    app.run(host="127.0.0.1", port=int(os.environ.get("PORT", "8000")), debug=False)
